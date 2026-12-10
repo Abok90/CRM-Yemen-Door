@@ -84,6 +84,7 @@
             };
 
             const [user, setUser] = useState(null);
+            const authUserIdRef = useRef(null);
             const [userRole, setUserRole] = useState(null); 
             const [authEmail, setAuthEmail] = useState('');
             const [authPassword, setAuthPassword] = useState('');
@@ -108,7 +109,9 @@
             const [loadingDB, setLoadingDB] = useState(false);
             const [isSubmitting, setIsSubmitting] = useState(false); 
             const [isQuickUpdating, setIsQuickUpdating] = useState(false); 
-            const [currentTab, setCurrentTab] = useState('dashboard');
+            // مكانك في السيستم (التاب والفلاتر) بيتحفظ — لو المتصفح قفل الصفحة وفتحها تاني ترجع لنفس المكان
+            const readUiState = (key, def) => { try { const v = sessionStorage.getItem('crmUi_' + key); return v == null ? def : JSON.parse(v); } catch (_) { return def; } };
+            const [currentTab, setCurrentTab] = useState(() => readUiState('tab', 'dashboard'));
             const [isSidebarOpen, setIsSidebarOpen] = useState(false);
             const [isSettingsOpen, setIsSettingsOpen] = useState(false);
             
@@ -125,6 +128,7 @@
             const [isEditing, setIsEditing] = useState(false);
             const [originalOrderId, setOriginalOrderId] = useState(null); 
             const [editReason, setEditReason] = useState(''); 
+            const [unlockShopify, setUnlockShopify] = useState(false); // إلغاء تثبيت التعديلات اليدوية ورجوع بيانات شوبيفاي
             
             const [isViewModalOpen, setIsViewModalOpen] = useState(false);
             const [viewOrder, setViewOrder] = useState(null);
@@ -171,12 +175,18 @@
             const [inventoryStock, setInventoryStock] = useState(() => { try { return JSON.parse(localStorage.getItem('crmInventoryStock') || '{}'); } catch(e) { return {}; } });
             const updateInventoryStock = (productName, qty) => { setInventoryStock(prev => { const next = { ...prev, [productName]: qty === '' ? '' : qty }; localStorage.setItem('crmInventoryStock', JSON.stringify(next)); return next; }); };
             
-            const [searchQuery, setSearchQuery] = useState('');
-            const [filterStatus, setFilterStatus] = useState('الكل');
-            const [filterPage, setFilterPage] = useState('الكل');
+            const [searchQuery, setSearchQuery] = useState(() => readUiState('search', ''));
+            const [filterStatus, setFilterStatus] = useState(() => readUiState('status', 'الكل'));
+            const [filterPage, setFilterPage] = useState(() => readUiState('page', 'الكل'));
             const [orderSortDir, setOrderSortDir] = useState('desc'); // desc = تنازلي (الأحدث أولاً)
-            const [dateFrom, setDateFrom] = useState('');
-            const [dateTo, setDateTo] = useState('');
+            const [dateFrom, setDateFrom] = useState(() => readUiState('from', ''));
+            const [dateTo, setDateTo] = useState(() => readUiState('to', ''));
+            useEffect(() => {
+                try {
+                    const st = { tab: currentTab, search: searchQuery, status: filterStatus, page: filterPage, from: dateFrom, to: dateTo };
+                    Object.entries(st).forEach(([k, v]) => sessionStorage.setItem('crmUi_' + k, JSON.stringify(v)));
+                } catch (_) {}
+            }, [currentTab, searchQuery, filterStatus, filterPage, dateFrom, dateTo]);
             const [statsDateFrom, setStatsDateFrom] = useState('');
             const [statsDateTo, setStatsDateTo] = useState('');
             const [selectedOrders, setSelectedOrders] = useState([]);
@@ -323,6 +333,19 @@
                 } catch (e) { notify('تعذر تحميل المنتجات. تحقق من الاتصال وأعد المحاولة.'); }
             };
 
+            // نسخة محفوظة من الأوردرات على الجهاز: السيستم يفتح فوراً بآخر بيانات، والجديد ينزل في الخلفية
+            const ORDERS_CACHE_KEY = 'crmOrdersCache_';
+            useEffect(() => {
+                if (!user?.id || ordersRef.current.length > 0) return;
+                try {
+                    const cached = JSON.parse(localStorage.getItem(ORDERS_CACHE_KEY + user.id) || 'null');
+                    if (cached && Array.isArray(cached.orders) && Date.now() - cached.at < 3 * 24 * 3600 * 1000) {
+                        setOrders(cached.orders);
+                        ordersRef.current = cached.orders;
+                    }
+                } catch (_) {}
+            }, [user?.id]);
+
             const DISPLAY_LIMIT = 500; // عدد الأوردرات الأقصى المحملة في الذاكرة — البحث يشمل كل قاعدة البيانات
             const HISTORY_DAYS = 90; // النافذة الزمنية الافتراضية بالأيام
 
@@ -358,8 +381,9 @@
                     const safeOrders = (data || []).map(o => ({ ...o, productPrice: Number(o.productPrice) || 0, shippingPrice: Number(o.shippingPrice) || 0 }));
                     setOrders(safeOrders);
                     ordersRef.current = safeOrders;
+                    try { localStorage.setItem(ORDERS_CACHE_KEY + user.id, JSON.stringify({ at: Date.now(), all: !!loadAllHistory, orders: safeOrders })); } catch (_) {}
                 } catch (error) { notify('تعذر تحميل الأوردرات. تحقق من الاتصال وأعد المحاولة.'); }
-            }, [user, loadAllHistory]);
+            }, [user?.id, loadAllHistory]);
 
             // تحويل أي أرقام عربية (٠-٩) أو فارسية (۰-۹) إلى إنجليزية تلقائياً في كل خانات الكتابة
             useEffect(() => {
@@ -426,10 +450,12 @@
 
 
             const handleRefreshData = async () => {
-                setLoadingDB(true);
+                // شاشة التحميل بس أول مرة (لو مفيش أوردرات ظاهرة) — بعد كده التحديث بيحصل في الخلفية
+                const firstLoad = ordersRef.current.length === 0;
+                if (firstLoad) setLoadingDB(true);
                 // أوردرات ومنتجات أولاً — الأهم للمستخدم
                 await Promise.all([fetchOrdersData(), fetchProducts()]);
-                setLoadingDB(false);
+                if (firstLoad) setLoadingDB(false);
                 // باقي البيانات في الخلفية بعد ما الصفحة تظهر
                 fetchRealStats();
                 fetchPublicUserNames();
@@ -530,8 +556,11 @@
                         const session = sessionResult?.data?.session;
                         if (mounted) {
                             if (session?.user) {
-                                setUser(session.user);
-                                await fetchUserRole(session.user.id, session.user.email);
+                                setUser(prev => (prev && prev.id === session.user.id ? prev : session.user));
+                                if (authUserIdRef.current !== session.user.id) {
+                                    authUserIdRef.current = session.user.id;
+                                    await fetchUserRole(session.user.id, session.user.email);
+                                }
                             } else { setAuthLoading(false); }
                         }
                     } catch (err) {
@@ -544,9 +573,15 @@
                 const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
                     if (mounted) {
                         if (session?.user) {
-                            setUser(session.user);
-                            fetchUserRole(session.user.id, session.user.email);
+                            // لما ترجع للتاب، Supabase بيجدد التوكن ويبعت الحدث ده تاني بنفس المستخدم.
+                            // زمان كنا بنعتبره دخول جديد فالسيستم كله يعيد التحميل (رفرش). دلوقتي بنتجاهله
+                            // طالما نفس المستخدم، وبنحمّل الصلاحيات بس لو المستخدم اتغير فعلاً.
+                            const sameUser = authUserIdRef.current === session.user.id;
+                            authUserIdRef.current = session.user.id;
+                            setUser(prev => (prev && prev.id === session.user.id ? prev : session.user));
+                            if (!sameUser) fetchUserRole(session.user.id, session.user.email);
                         } else {
+                            authUserIdRef.current = null;
                             setUser(null); setUserRole(null); setOrders([]); setAuthLoading(false);
                         }
                     }
@@ -629,7 +664,7 @@
                         supabase.removeChannel(presenceCh);
                     };
                 }
-            }, [user, userRole, isSuperAdmin, isPageManager, canAccessFinance]);
+            }, [user?.id, userRole?.id, userRole?.is_approved, isSuperAdmin, isPageManager, canAccessFinance]);
 
             useEffect(() => { setCurrentPage(1); }, [searchQuery, filterStatus, filterPage, dateFrom, dateTo, showDuplicatesOnly]);
             useEffect(() => { setSelectedOrders([]); }, [filterStatus, filterPage, searchQuery, dateFrom, dateTo]);
@@ -1059,8 +1094,12 @@
                 if (!phone) return;
                 const intlPhone = phone.startsWith('0') ? '2' + phone : phone;
                 const url = 'https://wa.me/' + intlPhone + '?text=' + encodeURIComponent(message);
-                // window.open مش بيشتغل في iOS PWA standalone mode — نستخدم location.href
-                window.location.href = url;
+                // window.open مش بيشتغل في iOS PWA standalone mode — هناك بس نستخدم location.href.
+                // غير كده بنفتح واتساب في تاب جديد عشان السيستم ميتقفلش ويعمل رفرش لما ترجع.
+                const isIosStandalone = window.navigator.standalone === true;
+                if (isIosStandalone) { window.location.href = url; return; }
+                const win = window.open(url, '_blank', 'noopener');
+                if (!win) window.location.href = url;
             };
 
             // جلب آخر رقم أوردر في الصفحة وإرجاع الرقم التالي
@@ -1121,7 +1160,7 @@
                 setNewOrder({...order, quantity: order.quantity || '1'}); setIsEditing(true); setOriginalOrderId(order.id); setIsAddModalOpen(true);
             };
             
-            const closeModal = () => { localStorage.removeItem('crmOrderDraft'); setHasDraft(false); setIsAddModalOpen(false); setIsEditing(false); setOriginalOrderId(null); setEditReason(''); setNewOrder(initialOrderState); setDuplicateWarnings([]); setProductSearchStr(''); setShowProductSuggestions(false); setSelectedProductDetails(null); };
+            const closeModal = () => { setUnlockShopify(false); localStorage.removeItem('crmOrderDraft'); setHasDraft(false); setIsAddModalOpen(false); setIsEditing(false); setOriginalOrderId(null); setEditReason(''); setNewOrder(initialOrderState); setDuplicateWarnings([]); setProductSearchStr(''); setShowProductSuggestions(false); setSelectedProductDetails(null); };
             const openViewModal = (order) => { setViewOrder(order); setQuickTracking(order.trackingNumber || ''); setQuickStatus(order.status || 'جاري التحضير'); setIsViewModalOpen(true); };
             const closeViewModal = () => { setIsViewModalOpen(false); setViewOrder(null); setCopiedType(''); setQuickTracking(''); };
 
@@ -1935,18 +1974,22 @@
                     }
                 } catch (_) { /* صامتة — هتتعاد في الدورة الجاية */ }
                 finally { autoSyncRef.current.running = false; }
-            }, [user, fetchOrdersData]);
+            }, [user?.id, fetchOrdersData]);
 
             useEffect(() => {
                 if (!user) return;
                 const first = setTimeout(runShopifyAutoSync, 3000);
                 const timer = setInterval(runShopifyAutoSync, 3 * 60 * 1000);
+                let hiddenAt = 0;
                 const onVisible = () => {
-                    if (document.visibilityState === 'visible' && Date.now() - autoSyncRef.current.last > 60 * 1000) runShopifyAutoSync();
+                    if (document.visibilityState === 'hidden') { hiddenAt = Date.now(); return; }
+                    // رجعت للسيستم: تحديث هادي في الخلفية من غير شاشة تحميل ومن غير ما تتقفل الشاشة اللي كنت فيها
+                    if (hiddenAt && Date.now() - hiddenAt > 60 * 1000) fetchOrdersData();
+                    if (Date.now() - autoSyncRef.current.last > 60 * 1000) runShopifyAutoSync();
                 };
                 document.addEventListener('visibilitychange', onVisible);
                 return () => { clearTimeout(first); clearInterval(timer); document.removeEventListener('visibilitychange', onVisible); };
-            }, [user, runShopifyAutoSync]);
+            }, [user?.id, runShopifyAutoSync, fetchOrdersData]);
 
             // مزامنة كل المنتجات من شوبيفاي (بالصور) وتنزيلها في كتالوج السيستم
             const [productSyncStatus, setProductSyncStatus] = useState('');
@@ -2057,6 +2100,10 @@
 
             const handleLogout = async () => {
                 setAuthLoading(true);
+                try {
+                    Object.keys(localStorage).filter(k => k.startsWith('crmOrdersCache_')).forEach(k => localStorage.removeItem(k));
+                    Object.keys(sessionStorage).filter(k => k.startsWith('crmUi_')).forEach(k => sessionStorage.removeItem(k));
+                } catch (_) {}
                 try { await supabase.auth.signOut(); } catch(e) { console.error('Sign out error:', e); }
                 window.location.reload();
             };
@@ -2089,6 +2136,24 @@
                     }
                 }
 
+                // تثبيت التعديل اليدوي: أي حقل اتعدّل هنا في أوردر جاي من شوبيفاي بيتسجل في crm_locked
+                // عشان المزامنة مع شوبيفاي (webhook / المزامنة التلقائية كل 3 دقايق) متكتبش فوقه.
+                let crmLocked = null;
+                if (isEditing && originalOrderData && originalOrderData.shopify_order_id) {
+                    const prevLocked = Array.isArray(originalOrderData.crm_locked) ? originalOrderData.crm_locked : [];
+                    const same = (a, b, num) => num ? Number(a) === Number(b) : String(a ?? '').trim() === String(b ?? '').trim();
+                    const changed = [['customer'], ['phone'], ['address'], ['item'], ['quantity', true], ['productPrice', true], ['shippingPrice', true]]
+                        .filter(([f, num]) => !same(originalOrderData[f], newOrder[f], num)).map(([f]) => f);
+                    const next = new Set(unlockShopify ? [] : [...prevLocked, ...changed]);
+                    // الحالة: بتتثبت بس لو رجّعتها لمرحلة قبل الشحن (عشان شوبيفاي ميرجّعهاش "الشحن")
+                    const newStatus = newOrder.status || 'جاري التحضير';
+                    if (newStatus !== originalOrderData.status) {
+                        if (['جاري التحضير', 'مراجعة', 'تاجيل'].includes(newStatus) && !unlockShopify) next.add('status');
+                        else next.delete('status');
+                    }
+                    crmLocked = [...next];
+                }
+
                 const orderPayload = {
                     id: finalOrderId, customer: newOrder.customer, address: newOrder.address, phone: newOrder.phone,
                     page: newOrder.page || (availablePages.length > 0 ? availablePages[0] : pages[0]), item: newOrder.item,
@@ -2096,6 +2161,13 @@
                     status: newOrder.status || 'جاري التحضير', notes: finalNotes, productPrice: Number(newOrder.productPrice) || 0,
                     shippingPrice: Number(newOrder.shippingPrice) || 0, trackingNumber: newOrder.trackingNumber || '', date: finalDate, user_id: user.id
                 };
+                if (crmLocked) orderPayload.crm_locked = crmLocked;
+                // لو رقم الطلب اتغير بنحافظ على ربط الأوردر بشوبيفاي (كان بيضيع)
+                if (isEditing && originalOrderData && originalOrderId !== finalOrderId && originalOrderData.shopify_order_id) {
+                    orderPayload.shopify_order_id = originalOrderData.shopify_order_id;
+                    if (originalOrderData.shopify_store) orderPayload.shopify_store = originalOrderData.shopify_store;
+                    if (originalOrderData.source) orderPayload.source = originalOrderData.source;
+                }
 
                 const savePayload = async (payload, editing, origId, newId) => {
                     const tryOp = async (p) => {
@@ -2120,6 +2192,11 @@
                         if (err.message && err.message.includes("'quantity'")) {
                             const { quantity, ...payloadWithout } = payload;
                             await tryOp(payloadWithout);
+                        } else if (err.message && err.message.includes('crm_locked')) {
+                            // عمود التثبيت لسه متضافش في قاعدة البيانات — نحفظ التعديل عادي ونبّه المدير
+                            const { crm_locked, ...payloadWithout } = payload;
+                            await tryOp(payloadWithout);
+                            if (isSuperAdmin) notify('التعديل اتحفظ، بس عشان يفضل ثابت ومتغيرهوش مزامنة شوبيفاي لازم تشغّل ملف sql/crm-locked-fields.sql مرة واحدة في Supabase.', 'warning');
                         } else { throw err; }
                     }
                 };
@@ -2650,7 +2727,7 @@
                                 <button onClick={handleInstallClick} className="sidebar-nav-item text-green-400 hover:text-green-300 w-full"><IconDownload size={18} /> <span>تثبيت التطبيق 📱</span></button>
                             </div>
                             <div className="pt-3 pb-1 text-center">
-                                <span className="text-[10px] text-slate-600 font-bold tracking-widest">v5.64</span>
+                                <span className="text-[10px] text-slate-600 font-bold tracking-widest">v5.65</span>
                             </div>
                         </nav>
                     </aside>
@@ -4350,6 +4427,21 @@
                                                 <div className="col-span-2 md:col-span-1"><label className="block text-[11px] md:text-sm font-black text-slate-700 mb-1.5">تغيير حالة الطلب</label><select className={`w-full px-3 py-2 md:px-4 md:py-2.5 bg-slate-50 border border-slate-200 rounded-lg outline-none font-bold text-xs md:text-sm`} value={newOrder.status} onChange={e => setNewOrder({...newOrder, status: e.target.value})}>{orderStatuses.map(status => <option key={status} value={status}>{status}</option>)}</select></div>
                                             </div>
                                         )}
+                                        {isEditing && (() => {
+                                            const orig = orders.find(o => o.id === originalOrderId);
+                                            const locked = orig && Array.isArray(orig.crm_locked) ? orig.crm_locked : [];
+                                            if (!orig || !orig.shopify_order_id || locked.length === 0) return null;
+                                            const names = { customer: 'الاسم', phone: 'الموبايل', address: 'العنوان', item: 'المنتج', quantity: 'الكمية', productPrice: 'السعر', shippingPrice: 'الشحن', status: 'الحالة' };
+                                            return (
+                                                <div className="col-span-2 p-3 rounded-2xl border-2 bg-sky-50 border-sky-200 text-xs font-bold text-sky-800">
+                                                    <div>🔒 متعدّل يدوياً في السيستم ومش هيتغير من شوبيفاي: {locked.map(f => names[f] || f).join('، ')}</div>
+                                                    <label className="flex items-center gap-2 mt-2 cursor-pointer text-slate-600">
+                                                        <input type="checkbox" checked={unlockShopify} onChange={e => setUnlockShopify(e.target.checked)} />
+                                                        رجّع التحديث التلقائي من شوبيفاي لكل الحقول دي
+                                                    </label>
+                                                </div>
+                                            );
+                                        })()}
                                         {isEditing && (() => {
                                             const isShippedOrder = orders.find(o => o.id === originalOrderId)?.status === 'الشحن' || orders.find(o => o.id === originalOrderId)?.trackingNumber;
                                             const mustReason = userRole?.role === 'agent' && isShippedOrder;
