@@ -1,7 +1,7 @@
 const { requireApprovedUser } = require('../lib/auth');
 const {
-  STORE_KEY, SHOPIFY_API_VERSION, buildOrderRow, shopifyOwnedFields, statusUpdates, orderDate,
-  supabaseRequest, orderFilter,
+  STORE_KEY, SHOPIFY_API_VERSION, buildOrderRow, shopifyOwnedFields, orderDate,
+  supabaseRequest, orderFilter, lockedSet, withoutLocked, statusRuleFor,
 } = require('../lib/shopify-order');
 
 function readJsonBody(req) {
@@ -48,15 +48,16 @@ async function runPool(items, limit, fn) {
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const ROW_COLUMNS = 'id,status,date,shopify_order_id,item,quantity,productPrice,shippingPrice,customer,phone,address';
 
-// الفرق بين بيانات شوبيفاي الحالية والصف في السيستم
+// الفرق بين بيانات شوبيفاي الحالية والصف في السيستم (من غير الحقول اللي اتعدلت يدوياً في السيستم)
 function diffPatch(order, row) {
   const patch = {};
-  for (const [k, v] of Object.entries(shopifyOwnedFields(order))) {
+  const locked = lockedSet(row);
+  for (const [k, v] of Object.entries(withoutLocked(shopifyOwnedFields(order), locked))) {
     const cur = row[k];
     const same = typeof v === 'number' ? Number(cur) === v : String(cur == null ? '' : cur) === String(v);
     if (!same) patch[k] = v;
   }
-  const rule = statusUpdates(order);
+  const rule = statusRuleFor(order, locked);
   if (rule && row.status !== rule.status) {
     const allowed = rule.in ? rule.in.includes(row.status) : !rule.notIn.includes(row.status);
     if (allowed) patch.status = rule.status;
@@ -73,10 +74,18 @@ async function processOrders(orders, mode) {
   // كل الأوردرات الموجودة في السيستم للمجموعة دي بطلب واحد
   const existingByShopify = new Map();
   const ids = orders.map(o => o.id);
+  let columns = ROW_COLUMNS + ',crm_locked';
   for (let i = 0; i < ids.length; i += 150) {
     const chunk = ids.slice(i, i + 150).join(',');
-    const rows = await supabaseRequest('GET',
-      `orders?shopify_store=eq.${STORE_KEY}&shopify_order_id=in.(${chunk})&select=${ROW_COLUMNS}`);
+    const path = (cols) => `orders?shopify_store=eq.${STORE_KEY}&shopify_order_id=in.(${chunk})&select=${cols}`;
+    let rows;
+    try { rows = await supabaseRequest('GET', path(columns)); }
+    catch (e) {
+      // عمود crm_locked لسه متضافش في قاعدة البيانات — نكمّل من غيره
+      if (columns === ROW_COLUMNS) throw e;
+      columns = ROW_COLUMNS;
+      rows = await supabaseRequest('GET', path(columns));
+    }
     for (const r of rows || []) {
       const k = String(r.shopify_order_id);
       if (!existingByShopify.has(k)) existingByShopify.set(k, []);
@@ -115,8 +124,13 @@ async function processOrders(orders, mode) {
   for (const { order, rows } of toMerge) {
     const row = buildOrderRow(order);
     const status = (rows[0] && rows[0].status) || row.status;
+    // الحقول المعدّلة يدوياً في السيستم بتفضل زي ما هي بعد الدمج
+    const locked = lockedSet(rows[0]);
+    const kept = {};
+    for (const f of locked) if (rows[0][f] !== undefined) kept[f] = rows[0][f];
+    if (locked.size) kept.crm_locked = rows[0].crm_locked;
     await supabaseRequest('DELETE', orderFilter(order.id));
-    await supabaseRequest('POST', 'orders', { ...row, status });
+    await supabaseRequest('POST', 'orders', { ...row, status, ...kept });
     counts.merged++;
   }
 
